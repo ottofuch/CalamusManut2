@@ -44,6 +44,8 @@ public class CalamusManut2Gui extends JFrame {
     private final JButton btnCriarBanco = new JButton("1. Criar Banco de Dados  (F2)");
     private final JButton btnDefinirParametros = new JButton("2. Definir Parâmetros Variáveis  (F3)");
     private final JButton btnEditorTabelas = new JButton("3. Editor de Tabelas  (F5)");
+    private final JButton btnEsvaziarLancamentos =
+            new JButton("4. Esvaziar Lançamentos (Backup em LancamAux)  (F6)");
     private final JButton btnAtualizarStatus = new JButton("Atualizar Status");
     private final JButton btnSair = new JButton("Sair  (F4 / ESC)");
 
@@ -63,8 +65,8 @@ public class CalamusManut2Gui extends JFrame {
 
     private void inicializarInterface() {
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setSize(760, 490);
-        setMinimumSize(new Dimension(720, 460));
+        setSize(820, 520);
+        setMinimumSize(new Dimension(780, 480));
         setLocationRelativeTo(null);
         setLayout(new BorderLayout(10, 10));
 
@@ -93,8 +95,8 @@ public class CalamusManut2Gui extends JFrame {
         gbc.fill = GridBagConstraints.BOTH;
         gbc.insets = new Insets(4, 4, 4, 4);
 
-        // Painel de Operações (3 botões principais)
-        JPanel painelOperacoes = new JPanel(new GridLayout(3, 1, 10, 12));
+        // Painel de Operações (4 botões principais)
+        JPanel painelOperacoes = new JPanel(new GridLayout(4, 1, 10, 10));
         painelOperacoes.setBorder(new CompoundBorder(
                 new TitledBorder(" Operações Principais "),
                 new EmptyBorder(12, 12, 12, 12)
@@ -106,14 +108,18 @@ public class CalamusManut2Gui extends JFrame {
                 "Define Data Inicial, Data Final e Máscara do Plano de Contas em ParametrosVariaveis.");
         estilizarBotaoPrincipal(btnEditorTabelas,
                 "Consulta e edita registros diretamente nas tabelas do banco H2 com travas de integridade.");
+        estilizarBotaoPrincipal(btnEsvaziarLancamentos,
+                "Copia todo o conteúdo de lancamentos para Lancamaux (backup) e esvazia lancamentos em transação única.");
 
         btnCriarBanco.addActionListener(e -> acaoCriarBanco());
         btnDefinirParametros.addActionListener(e -> acaoAbrirDefinirParametros());
         btnEditorTabelas.addActionListener(e -> acaoAbrirEditorTabelas());
+        btnEsvaziarLancamentos.addActionListener(e -> acaoEsvaziarLancamentosComBackup());
 
         painelOperacoes.add(btnCriarBanco);
         painelOperacoes.add(btnDefinirParametros);
         painelOperacoes.add(btnEditorTabelas);
+        painelOperacoes.add(btnEsvaziarLancamentos);
 
         gbc.gridx = 0;
         gbc.gridy = 0;
@@ -174,7 +180,8 @@ public class CalamusManut2Gui extends JFrame {
         JPanel painelRodape = new JPanel(new BorderLayout());
         painelRodape.setBorder(new EmptyBorder(4, 18, 12, 18));
 
-        JLabel lblAtalhos = new JLabel("Atalhos: F2 Criar Banco | F3 Parâmetros | F5 Editor | F4 / ESC Sair");
+        JLabel lblAtalhos = new JLabel(
+                "Atalhos: F2 Criar Banco | F3 Parâmetros | F5 Editor | F6 Esvaziar Lançamentos | F4 / ESC Sair");
         lblAtalhos.setFont(new Font("Dialog", Font.ITALIC, 11));
         lblAtalhos.setForeground(Color.DARK_GRAY);
 
@@ -205,6 +212,7 @@ public class CalamusManut2Gui extends JFrame {
         registrarAtalho(KeyEvent.VK_F2, "criarBancoF2", this::acaoCriarBanco);
         registrarAtalho(KeyEvent.VK_F3, "definirParamF3", this::acaoAbrirDefinirParametros);
         registrarAtalho(KeyEvent.VK_F5, "editorTabelasF5", this::acaoAbrirEditorTabelas);
+        registrarAtalho(KeyEvent.VK_F6, "esvaziarLancF6", this::acaoEsvaziarLancamentosComBackup);
         registrarAtalho(KeyEvent.VK_F4, "sairF4", this::acaoSair);
         registrarAtalho(KeyEvent.VK_ESCAPE, "sairEsc", this::acaoSair);
     }
@@ -310,6 +318,113 @@ public class CalamusManut2Gui extends JFrame {
             }
         });
         editor.setVisible(true);
+    }
+
+    // ==================== Ação 4: Esvaziar Lançamentos (Backup em LancamAux) ====================
+
+    private void acaoEsvaziarLancamentosComBackup() {
+        if (!verificarBancoExistenteParaModulo("Esvaziar Lançamentos (Backup em LancamAux)")) {
+            return;
+        }
+
+        int qtdLancamentos;
+        int qtdLancamAux;
+        try (Connection conn = SelectApp.connectExistente()) {
+            qtdLancamentos = SelectApp.contarRegistros(conn, "lancamentos");
+            qtdLancamAux = SelectApp.contarRegistros(conn, "Lancamaux");
+        } catch (SQLException ex) {
+            exibirErroEsvaziamentoSql("consultar a contagem atual de registros", ex);
+            return;
+        }
+
+        if (qtdLancamentos == 0) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "A tabela 'lancamentos' já está vazia (0 registros).\n\n"
+                    + "Nenhuma alteração foi executada e o conteúdo atual de 'lancamaux' ("
+                    + qtdLancamAux + " registro(s)) foi preservado.",
+                    "Tabela Lançamentos Vazia",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+            atualizarPainelStatus();
+            return;
+        }
+
+        String mensagemConfirmacao =
+                "Quantidade atual de registros em 'lancamentos': " + qtdLancamentos + "\n"
+                + "Quantidade atual de registros em 'lancamaux': " + qtdLancamAux + "\n\n"
+                + "Ao confirmar esta operação:\n"
+                + "  1. Todo o conteúdo atual de 'lancamentos' (" + qtdLancamentos + " registro(s)) será copiado para 'lancamaux',\n"
+                + "     SUBSTITUINDO completamente o conteúdo anterior de 'lancamaux'.\n"
+                + "  2. Somente após validar a cópia exata, a tabela 'lancamentos' será esvaziada.\n"
+                + "  3. O Plano de Contas, os Históricos e os Parâmetros permanecerão intactos.\n\n"
+                + "Deseja realmente fazer o backup em 'lancamaux' e esvaziar 'lancamentos'?";
+
+        Object[] opcoes = {"Sim", "Não"};
+        int escolha = JOptionPane.showOptionDialog(
+                this,
+                mensagemConfirmacao,
+                "Confirmar Esvaziamento de Lançamentos (Backup em LancamAux)",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE,
+                null,
+                opcoes,
+                opcoes[1] // opção padrão: "Não"
+        );
+        if (escolha != JOptionPane.YES_OPTION) {
+            return;
+        }
+
+        btnEsvaziarLancamentos.setEnabled(false);
+        setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+        try {
+            SelectApp.ResultadoEsvaziamentoLancamentos res =
+                    SelectApp.esvaziarLancamentosComBackupEmLancamAux();
+            atualizarPainelStatus();
+
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Operação concluída com sucesso em transação única (commit + CHECKPOINT SYNC)!\n\n"
+                    + "• Backup copiado para 'lancamaux': " + res.registrosCopiadosParaAux() + " registro(s)\n"
+                    + "• Registros removidos de 'lancamentos': " + res.registrosRemovidosLancamentos() + " registro(s)\n"
+                    + "• Estado atual: 'lancamentos' vazia (0 registros) | Plano de Contas e Históricos preservados.",
+                    "Lançamentos Esvaziados com Backup",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+        } catch (SQLException ex) {
+            atualizarPainelStatus();
+            exibirErroEsvaziamentoSql("esvaziar 'lancamentos' com backup em 'lancamaux'", ex);
+        } catch (RuntimeException ex) {
+            atualizarPainelStatus();
+            String detalhe = ex.getClass().getName() + ": " + ex.getMessage();
+            System.err.println("Erro inesperado ao esvaziar lancamentos (rollback executado): " + detalhe);
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Erro inesperado ao esvaziar 'lancamentos'.\n"
+                    + "O rollback foi executado e a tabela 'lancamentos' foi mantida intacta.\n\n"
+                    + "Motivo técnico:\n" + detalhe,
+                    "Erro no Esvaziamento de Lançamentos",
+                    JOptionPane.ERROR_MESSAGE
+            );
+        } finally {
+            setCursor(Cursor.getDefaultCursor());
+            btnEsvaziarLancamentos.setEnabled(true);
+        }
+    }
+
+    private void exibirErroEsvaziamentoSql(String operacao, SQLException ex) {
+        String detalhe = "Mensagem: " + ex.getMessage()
+                + "\nSQLState: " + ex.getSQLState()
+                + "\nErrorCode: " + ex.getErrorCode();
+        System.err.println("Erro SQL ao " + operacao + " (rollback executado): " + detalhe.replace("\n", " | "));
+        JOptionPane.showMessageDialog(
+                this,
+                "Erro ao " + operacao + " no banco H2.\n"
+                + "O rollback foi executado e a tabela 'lancamentos' foi mantida intacta.\n\n"
+                + "Detalhes técnicos:\n" + detalhe,
+                "Erro SQL no Banco H2",
+                JOptionPane.ERROR_MESSAGE
+        );
     }
 
     private boolean verificarBancoExistenteParaModulo(String nomeModulo) {

@@ -25,7 +25,8 @@ public final class SelectApp {
     public static final Path DB_TRACE_FILE = DB_DIR.resolve("Calamus.trace.db");
 
     public static final String DB_URL = "jdbc:h2:./bd/Calamus";
-    public static final String DB_URL_EXISTENTE = "jdbc:h2:./bd/Calamus;IFEXISTS=TRUE";
+    public static final String DB_URL_EXISTENTE =
+            "jdbc:h2:./bd/Calamus;IFEXISTS=TRUE;AUTO_COMPACT_FILL_RATE=0;WRITE_DELAY=0";
     public static final String DB_USER = "sa";
     public static final String DB_PASSWORD = "";
 
@@ -125,6 +126,13 @@ public final class SelectApp {
     }
 
     public record ResultadoCriacaoBanco(Path arquivoBanco, List<ResumoTabelaCriada> tabelas) {
+    }
+
+    public record ResultadoEsvaziamentoLancamentos(
+            int registrosOriginais,
+            int registrosCopiadosParaAux,
+            int registrosRemovidosLancamentos,
+            int registrosAuxAntes) {
     }
 
     private SelectApp() {
@@ -235,6 +243,117 @@ public final class SelectApp {
         try (PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             return rs.next() ? rs.getInt(1) : 0;
+        }
+    }
+
+    /**
+     * Esvazia a tabela lancamentos de forma segura dentro de uma única transação JDBC,
+     * copiando previamente todo o conteúdo para Lancamaux (substituindo o conteúdo anterior
+     * de Lancamaux), validando a igualdade exata de registros antes de apagar lancamentos,
+     * executando commit explícito e CHECKPOINT SYNC no H2.
+     *
+     * Plano de Contas, Históricos e Parâmetros não são tocados.
+     * Em caso de erro SQL ou de runtime, executa rollback seguro mantendo lancamentos intacta.
+     */
+    public static ResultadoEsvaziamentoLancamentos esvaziarLancamentosComBackupEmLancamAux()
+            throws SQLException {
+
+        String sqlLimparAux = "DELETE FROM Lancamaux";
+        String sqlCopiarParaAux = """
+                INSERT INTO Lancamaux (
+                    clave, datalancam, debitoreduzido, debitolongo, creditoreduzido, creditolongo,
+                    valordebito, valorcredito, codigohistorico, complemento, naoprimeiraformula,
+                    nomecontadebito, nomecontacredito, textocodigohistorio, valorpartida
+                )
+                SELECT
+                    clave, datalancam, debitoreduzido, debitolongo, creditoreduzido, creditolongo,
+                    valordebito, valorcredito, codigohistorico, complemento, naoprimeiraformula,
+                    nomecontadebito, nomecontacredito, textocodigohistorio, valorpartida
+                FROM lancamentos
+                """;
+        String sqlLimparLancamentos = "DELETE FROM lancamentos";
+
+        try (Connection conn = connectExistente()) {
+            boolean autoCommitAnterior = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                int qtdLancamentos = contarRegistros(conn, "lancamentos");
+                int qtdAuxAntes = contarRegistros(conn, "Lancamaux");
+
+                if (qtdLancamentos == 0) {
+                    if (!conn.getAutoCommit()) {
+                        conn.rollback();
+                    }
+                    return new ResultadoEsvaziamentoLancamentos(0, 0, 0, qtdAuxAntes);
+                }
+
+                // a) Esvaziar Lancamaux
+                try (PreparedStatement psDelAux = conn.prepareStatement(sqlLimparAux)) {
+                    psDelAux.executeUpdate();
+                }
+
+                // b) Copiar todos os registros de lancamentos para Lancamaux (colunas explícitas)
+                int qtdCopiados;
+                try (PreparedStatement psCopiar = conn.prepareStatement(sqlCopiarParaAux)) {
+                    qtdCopiados = psCopiar.executeUpdate();
+                }
+
+                // c) Validar contagem exata em Lancamaux antes de apagar lancamentos
+                int qtdAuxAposCopia = contarRegistros(conn, "Lancamaux");
+                if (qtdCopiados != qtdLancamentos || qtdAuxAposCopia != qtdLancamentos) {
+                    throw new SQLException(
+                            "Divergência na conferência do backup em Lancamaux: esperado=" + qtdLancamentos
+                            + ", inseridos=" + qtdCopiados
+                            + ", encontrados em Lancamaux=" + qtdAuxAposCopia
+                            + ". A tabela lancamentos foi preservada intacta (rollback executado).",
+                            "22000",
+                            0
+                    );
+                }
+
+                // d) Somente após confirmar a cópia, esvaziar lancamentos
+                int qtdRemovidos;
+                try (PreparedStatement psDelLanc = conn.prepareStatement(sqlLimparLancamentos)) {
+                    qtdRemovidos = psDelLanc.executeUpdate();
+                }
+                if (qtdRemovidos != qtdLancamentos) {
+                    throw new SQLException(
+                            "Divergência ao esvaziar lancamentos: esperado remover " + qtdLancamentos
+                            + ", removidos=" + qtdRemovidos
+                            + ". Transação revertida (rollback executado).",
+                            "22000",
+                            0
+                    );
+                }
+
+                // e) Commit explícito e CHECKPOINT SYNC garantindo persistência em disco no H2
+                if (!conn.getAutoCommit()) {
+                    conn.commit();
+                }
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.execute("CHECKPOINT SYNC");
+                }
+
+                return new ResultadoEsvaziamentoLancamentos(
+                        qtdLancamentos, qtdCopiados, qtdRemovidos, qtdAuxAntes);
+            } catch (SQLException | RuntimeException ex) {
+                try {
+                    if (!conn.isClosed() && !conn.getAutoCommit()) {
+                        conn.rollback();
+                    }
+                } catch (SQLException rollbackEx) {
+                    ex.addSuppressed(rollbackEx);
+                }
+                throw ex;
+            } finally {
+                try {
+                    if (!conn.isClosed() && conn.getAutoCommit() != autoCommitAnterior) {
+                        conn.setAutoCommit(autoCommitAnterior);
+                    }
+                } catch (SQLException ignored) {
+                    // conexão será fechada pelo try-with-resources
+                }
+            }
         }
     }
 
